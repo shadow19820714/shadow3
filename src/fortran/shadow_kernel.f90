@@ -31,13 +31,16 @@ Module shadow_kernel
   	use shadow_beamio
   	use shadow_math
   	use shadow_variables
-  	use shadow_roughness
+	use shadow_roughness
 	use shadow_globaldefinitions !, only : ski, skr, skc
+#ifdef SHADOW_OPENMP
+	use omp_lib
+#endif
 
   	implicit none
   
 
-  	integer (kind=ski) :: ione, izero, itwo, ithree, ifour, i_one, i_two, i101, i201, i501
+	integer (kind=ski) :: ione, izero, itwo, ithree, ifour, i_one, i_two, i101, i201
   	parameter (izero=0)
   	parameter (ione=1)
   	parameter (itwo=2)
@@ -46,8 +49,17 @@ Module shadow_kernel
   	parameter (i_one=-1)
   	parameter (i_two=-2)
   	parameter (i101=101)
-  	parameter (i201=201)
-  	parameter (i501=501)
+	parameter (i201=201)
+
+#ifdef SHADOW_OPENMP
+	integer(kind=ski), parameter :: shadow_omp_min_rays = 2048
+#endif
+
+  ! Optional state reuse for applications that call TraceOE repeatedly on
+  ! chunks of the same beam.  The default is false, so the public TraceOE
+  ! behavior remains unchanged for existing callers.
+  logical :: shadow_trace_reuse_setup = .false.
+  logical :: shadow_trace_setup_ready = .false.
   
   	!---- Variables ----!
 
@@ -405,6 +417,11 @@ type, public :: crystalData
     real(kind=skr)                               :: version
 end type crystalData
 
+! Crystal data are loaded once during MSETUP and read by every photon.
+! Keeping the large derived object in module storage avoids a shared local
+! SAVE descriptor when CRYSTAL is entered by multiple OpenMP workers.
+type(crystalData), target, save :: shadow_crystal_xtal
+
 
   
   !---- Everything FROM HERE is private unless explicitly made public ----!
@@ -421,6 +438,7 @@ end type crystalData
         public :: PoolOEToGlobal,PoolSourceToGlobal
         public :: GlobalToPoolOE,GlobalToPoolSource
         public :: traceoe,Shadow3Trace
+        public :: shadow_set_trace_reuse
         ! these routines should be moved to shadow_postprocessors
         public :: presurface_translate, prerefl_test, pre_mlayer_scan
   
@@ -459,6 +477,53 @@ end type crystalData
   
   
 Contains
+
+  subroutine shadow_set_trace_reuse(enabled)
+    logical, intent(in) :: enabled
+    shadow_trace_reuse_setup = enabled
+    shadow_trace_setup_ready = .false.
+  end subroutine shadow_set_trace_reuse
+
+  ! Return wall-clock time for TraceOE diagnostics.  The serial build uses
+  ! CPU_TIME so the same output remains available without OpenMP.
+  real(kind=skr) function shadow_wall_time()
+#ifdef SHADOW_OPENMP
+    shadow_wall_time = omp_get_wtime()
+#else
+    call cpu_time(shadow_wall_time)
+#endif
+  end function shadow_wall_time
+
+#ifdef SHADOW_OPENMP
+  ! The mirror kernel contains several legacy paths with shared random
+  ! number generators and stateful material/surface routines.  Only enable
+  ! the direct OpenMP kernel when the selected OE is a deterministic
+  ! specular mirror.  Other physical models continue through MIRROR1.
+  logical function shadow_omp_mirror_safe()
+    shadow_omp_mirror_safe = .false.
+
+    if (f_refrac     /= 0) return
+    if (f_reflec     /= 0 .and. (f_reflec /= 1 .or. f_crystal /= 1)) return
+    if (f_grating    /= 0) return
+    if (f_bragg_a    /= 0) return
+    if (f_mosaic     /= 0) return
+    if (f_johansson  /= 0) return
+    if (f_roughness  /= 0) return
+    if (f_ripple     /= 0) return
+    if (f_facet      /= 0) return
+    if (f_segment    /= 0) return
+    if (f_koma       /= 0) return
+    if (f_angle      /= 0) return
+    if (f_move       /= 0) return
+
+    ! INTERCEPT is read-only for these conic cases.  The torus and general
+    ! polynomial paths use larger legacy solvers and remain serial here.
+    if (fmirr /= 1 .and. fmirr /= 2 .and. fmirr /= 4 .and. fmirr /= 5) return
+
+    shadow_omp_mirror_safe = .true.
+  end function shadow_omp_mirror_safe
+#endif
+
   !
   !---- Public Routines ----!
   !
@@ -1045,7 +1110,7 @@ END SUBROUTINE crystal_printCrystalData
 !C   REFRAC       |
 !C
 !C
-SUBROUTINE CRYSTAL_FH(fUnit, xtal, PHOT, THETA, &                      ! inputs
+RECURSIVE SUBROUTINE CRYSTAL_FH(fUnit, xtal, PHOT, THETA, &                      ! inputs
                     FH,FH_BAR,F_0,PSI_H,PSI_HBAR,PSI_0,REFRAC,STRUCT) ! outputs
 
 implicit none
@@ -1302,7 +1367,7 @@ END SUBROUTINE CRYSTAL_FH
 ! C
 ! C---
 
-  Subroutine CRYSTAL (Q_PHOT, SIN_Q_ANG, SIN_Q_REF, SIN_BRG, &
+  recursive Subroutine CRYSTAL (Q_PHOT, SIN_Q_ANG, SIN_Q_REF, SIN_BRG, &
        R_S, R_P,PHASE_S, PHASE_P, DEPHT_MFP_S, DEPHT_MFP_P,  &
        DELTA_REF, THETA_B, KWHAT)
     
@@ -1337,7 +1402,7 @@ END SUBROUTINE CRYSTAL_FH
     real(kind=skr) :: omega, pp, qq, qp_mosaic, qs_mosaic, r_lam0
     real(kind=skr) :: r_p1, r_s1, r_struct, ratio, rn
     real(kind=skr) :: rs_mosaic, rp_mosaic, sin_alfa, sin_gra, sin_q
-    real(kind=skr) :: temper, theta_inc_o, ass_fac
+    real(kind=skr) :: temper, theta_inc_o, ass_fac, theta, gamma
     real(kind=skr) :: a_mosaic, aap_mosaic, aas_mosaic
     real(kind=skr) :: absorp, alpha_zac, c_ppol
     integer(kind=ski) :: i,nener,nrefl,i_latt, ierr
@@ -1346,7 +1411,7 @@ END SUBROUTINE CRYSTAL_FH
     !
     character(len=1) :: stmp
     integer(kind=ski) :: i_file_refl_version
-    type(crystalData) :: xtal
+    type(crystalData), pointer :: xtal
 
     ! C
     ! C SAVE the variables that need to be saved across subsequent invocations
@@ -1357,7 +1422,9 @@ END SUBROUTINE CRYSTAL_FH
          ATNUM_A,ATNUM_B,TEMPER, &
          GA,GA_BAR,GB,GB_BAR, &
          CA,CB, &
-         NREFL, ENERGY, FP_A, FPP_A, FP_B, FPP_B, i_file_refl_version, xtal
+         NREFL, ENERGY, FP_A, FPP_A, FP_B, FPP_B, i_file_refl_version
+
+    xtal => shadow_crystal_xtal
     ! C
     CI	= (0.0D0,1.0D0)
     ! C
@@ -2120,8 +2187,10 @@ END SUBROUTINE CRYSTAL_FH
     integer(kind=ski),            intent(in)    :: i_what
     real(kind=skr),dimension(:,:),intent(inout) ::  RAY,AP,PHASE
     
-    real(kind=skr),dimension(6 ,npoint) ::  RAY_STORE
-    real(kind=skr),dimension(12,npoint) ::  PLATE
+    ! These arrays are used only for optional plate images.  Allocating them
+    ! unconditionally made every image calculation consume 18*NPOINT doubles.
+    real(kind=skr),dimension(:,:),allocatable :: RAY_STORE
+    real(kind=skr),dimension(:,:),allocatable :: PLATE
     
     ! 
     real(kind=skr)  :: xnew,znew
@@ -2140,6 +2209,14 @@ END SUBROUTINE CRYSTAL_FH
     !SAVE		PLATE, RAY_STORE
     
     WRITE(6,*)'Call to IMAGE'
+
+    IF (N_PLATES.GT.0) THEN
+       ALLOCATE(RAY_STORE(6,NPOINT),PLATE(12,NPOINT),STAT=IERR)
+       IF (IERR.NE.0) CALL LEAVE('IMAGE','Unable to allocate plate work arrays',IERR)
+    ELSE IF (FSLIT.EQ.1) THEN
+       ALLOCATE(PLATE(12,NPOINT),STAT=IERR)
+       IF (IERR.NE.0) CALL LEAVE('IMAGE','Unable to allocate slit work array',IERR)
+    END IF
     
     
     ! ** Computes first the intercept onto the true image plane, to be used
@@ -2404,7 +2481,9 @@ END SUBROUTINE CRYSTAL_FH
        ! C	END IF
        
 300 CONTINUE
-9990 FORMAT (I4.4)
+    IF (ALLOCATED(RAY_STORE)) DEALLOCATE(RAY_STORE)
+    IF (ALLOCATED(PLATE)) DEALLOCATE(PLATE)
+ 9990 FORMAT (I4.4)
     WRITE(6,*)'Exit from IMAGE'
          
   End Subroutine image1
@@ -6208,6 +6287,10 @@ SUBROUTINE RESTART (RAY,PHASE,AP)
 ! C the ray direction cosine and polarization vectors.
 ! C TEMP_1 and TEMP_2 are utility vectors.
 ! C
+#ifdef SHADOW_OPENMP
+!$omp parallel do if(NPOINT >= shadow_omp_min_rays) &
+!$omp& private(TEMP_1,TEMP_2,TEMP_1P,TEMP_2P)
+#endif
 	DO 100 ITIME = 1,NPOINT
       	  IF (RAY(10,ITIME).LT.-1.0D6) THEN
      		GO TO 100
@@ -6294,6 +6377,9 @@ SUBROUTINE RESTART (RAY,PHASE,AP)
 	END IF
 
 100	CONTINUE
+#ifdef SHADOW_OPENMP
+!$omp end parallel do
+#endif
 
      	WRITE(6,*)'Exit from RESTART'
 
@@ -6684,7 +6770,10 @@ SUBROUTINE SCREEN (RAY,AP_IN,PH_IN,I_WHAT,I_ELEMENT)
 
         character(len=sklen)        :: locfile,file_tmp
 
-        real(kind=skr),dimension(12,NPOINT) :: out,ph_out,ap_out
+        ! Phase and polarization have only three components.  The old code
+        ! allocated 12*NPOINT for each of these arrays.
+        real(kind=skr),dimension(12,NPOINT) :: out
+        real(kind=skr),dimension(3,NPOINT)  :: ph_out,ap_out
         real(kind=skr),dimension(3)::v_out,p_in,p_screen,a_vec,ap_vec
         real(kind=skr),dimension(3)::scr_cen,ux_sc,wy_sc,vz_sc
         ! added srio
@@ -7701,13 +7790,14 @@ End Subroutine setsour
 ! C---
 SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
 
+        use, intrinsic :: iso_fortran_env, only: int64
 
 ! C This routine now takes an additional parameter SERR which indiates
 ! C whether errors occur when calculating the ray's intersection with the
 ! C mirror as specified by a PRESURFACE spline file.
 
-! C Below, the CSPL, X, and Y have been changed to allow a maximum of
-! C 201 points instead of 101.  => Now is 501 in X and allocatable in Y 
+! C The historical 501-column layout is retained for existing spline files.
+! C Larger X meshes use arrays sized to NX.
 ! C
 
         !implicit real(kind=skr) (a-e,g-h,o-z)
@@ -7720,9 +7810,7 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
         integer(kind=ski), intent(inout)  :: ierr
 
 
-        !DIMENSION CSPL (2,201,2,201),X(201),Y(201),PDS(6)
-        !DIMENSION X(501),PDS(6)
-	real(kind=skr),dimension(501)                 :: X
+	real(kind=skr),dimension(:),allocatable       :: X
 	real(kind=skr),dimension(:),allocatable       :: Y
      	real(kind=skr),dimension(:,:,:,:),allocatable :: CSPL
 	real(kind=skr),dimension(6)                   :: PDS
@@ -7735,18 +7823,22 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
         character(len=sklen) :: stmp
 	real(kind=skr),dimension(:,:),allocatable :: Z
 	real(kind=skr),dimension(:),allocatable   :: wk
-        integer(kind=ski) :: i,j,ic,iTmp2,nw,ier
+        integer(kind=ski) :: i,j,ic,nw,ier
         integer(kind=ski) :: nx,ny
+        integer(int64) :: nw64
 	real(kind=skr)    :: dsdx, dsdy
 ! C
 ! C SAVE the variables that need to be saved across subsequent invocations
 ! C of this subroutine. 
 ! C
-        SAVE NX, NY, X, Y, CSPL
+        SAVE NX, NY, IC, X, Y, CSPL
 
 
         SERR = 0
         IF (IERR.EQ.-1) THEN
+            IF(ALLOCATED(X))    DEALLOCATE(X)
+            IF(ALLOCATED(Y))    DEALLOCATE(Y)
+            IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
             ! C 
             ! C Replace OPEN calls with library routine FOPENR()
             ! C	  CALL FOPENR(20, FILE_RIP, 'UNFORMATTED', IFERR, IOSTAT)
@@ -7758,70 +7850,135 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
                 return
             endif
             if (trim(stmp) .ne. "FORMATTED") then 
-               OPEN  (20, FILE=GfConvertStringArrToString(FILE_RIP), STATUS='OLD', FORM='UNFORMATTED')
-               READ  (20) NX, NY
-               if ((NX .gt. 100000) .or. (NY .gt. 1000000) .or. & 
-                   (NX .lt. 0) .or. (NY .lt. 0)) then 
-                   !
-                   ! unrealistic numbers mean that the file is perhaps ASCII
-                   ! so presurface is not run
-                   !
-                   stmp = "FORMATTED"
+               OPEN  (20, FILE=GfConvertStringArrToString(FILE_RIP), STATUS='OLD', &
+                      FORM='UNFORMATTED', IOSTAT=iErr)
+               IF (iErr.NE.0) THEN
+                   ierr = -1000
+                   RETURN
+               END IF
+               READ  (20,IOSTAT=iErr) NX, NY
+               IF (iErr.NE.0) THEN
                    CLOSE(20)
-                   goto 1010
-               endif
-
-               allocate( Y(NY) )
-               allocate( CSPL(2,501,2,NY) )
-               READ  (20) X,Y
-               READ  (20) CSPL
+                   ierr = -1000
+                   RETURN
+               END IF
+               IF ((NX.LT.4).OR.(NY.LT.4)) THEN
+                   CLOSE(20)
+                   ierr = -1000
+                   RETURN
+               END IF
+               ic = max(nx,501)
+               allocate(X(ic),Y(NY),CSPL(2,ic,2,NY),stat=iErr)
+               IF (iErr.NE.0) THEN
+                   IF(ALLOCATED(X))    DEALLOCATE(X)
+                   IF(ALLOCATED(Y))    DEALLOCATE(Y)
+                   IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
+                   CLOSE(20)
+                   ierr = -1000
+                   RETURN
+               END IF
+               READ  (20,IOSTAT=iErr) X,Y
+               IF (iErr.NE.0) THEN
+                   CLOSE(20)
+                   DEALLOCATE(X,Y,CSPL)
+                   ierr = -1000
+                   RETURN
+               END IF
+               READ  (20,IOSTAT=iErr) CSPL
+               IF (iErr.NE.0) THEN
+                   CLOSE(20)
+                   DEALLOCATE(X,Y,CSPL)
+                   ierr = -1000
+                   RETURN
+               END IF
                CLOSE (20)
             endif
-            
-1010        continue
+
             if (trim(stmp) .eq. "FORMATTED") then 
                !
                ! compute "on the fly" the spline as presurface has not been used. 
                ! This part has been copied from shadow_preprocessors->presurface
                !
                !print*,'SUR_SPLINE: data input file before presurface.'
-               OPEN  (20, FILE=GfConvertStringArrToString(FILE_RIP), STATUS='OLD', FORM='FORMATTED')
-               READ  (20,*) NX, NY
+               OPEN  (20, FILE=GfConvertStringArrToString(FILE_RIP), STATUS='OLD', &
+                      FORM='FORMATTED',IOSTAT=iErr)
+               IF (iErr.NE.0) THEN
+                  ierr = -1000
+                  RETURN
+               END IF
+               READ  (20,*,IOSTAT=iErr) NX, NY
+               IF (iErr.NE.0) THEN
+                  CLOSE(20)
+                  IF(ALLOCATED(X))    DEALLOCATE(X)
+                  IF(ALLOCATED(Y))    DEALLOCATE(Y)
+                  IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
+                  ierr = -1000
+                  RETURN
+               END IF
                if ((nx .lt. 4) .or. (ny .lt. 4)) then
                   !print *,'SUR_SPLINE: Error: Not enough points to define arrays. Must be at'
                   !print *,'            least 4 points in each direction.'
+                  CLOSE(20)
                   ierr = -1000
                   return
                endif
-               if (nx .gt. 501) then
-                  print *,'SUR_SPLINE: Error: Array X too large: '
-                  print *,'            Maximum allowed is 501 points in X, unlimited in Y.'
-                  print *,'            Please retry with smaller arrays.'
+               ic = max(nx,501)
+               nw64 = 2_int64*int(ic,int64)*int(ny,int64) + &
+                      2_int64*int(max(ic,ny),int64)
+               if (nw64.gt.int(huge(nw),int64)) then
+                  print *,'SUR_SPLINE: Error: Surface mesh is too large.'
+                  CLOSE(20)
                   ierr = -1000
                   return
                endif
-               nw = 2*501*ny+2*max(501,ny)
-               allocate(Z(501,NY))    
-               allocate(WK(nw))
-
-               allocate(Y(NY))
-               allocate(CSPL(2,501,2,NY))
-               ic = 1+max(501,ny)
-               READ (20,*) (Y(I),I=1,NY)
+               nw = int(nw64,kind=ski)
+               allocate(X(ic),Z(ic,NY),WK(nw),Y(NY),CSPL(2,ic,2,NY),stat=iErr)
+               IF (iErr.NE.0) THEN
+                  IF(ALLOCATED(X))    DEALLOCATE(X)
+                  IF(ALLOCATED(Z))    DEALLOCATE(Z)
+                  IF(ALLOCATED(WK))   DEALLOCATE(WK)
+                  IF(ALLOCATED(Y))    DEALLOCATE(Y)
+                  IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
+                  CLOSE(20)
+                  ierr = -1000
+                  RETURN
+               END IF
+               X = 0.0_skr
+               Z = 0.0_skr
+               READ (20,*,IOSTAT=iErr) (Y(I),I=1,NY)
+               IF (iErr.NE.0) THEN
+                  CLOSE(20)
+                  IF(ALLOCATED(X))    DEALLOCATE(X)
+                  IF(ALLOCATED(Y))    DEALLOCATE(Y)
+                  IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
+                  ierr = -1000
+                  RETURN
+               END IF
                DO I=1,NX
-                 READ (20,*) X(I),(Z(I,J),J=1,NY)
+                 READ (20,*,IOSTAT=iErr) X(I),(Z(I,J),J=1,NY)
+                 IF (iErr.NE.0) THEN
+                    CLOSE(20)
+                    IF(ALLOCATED(X))    DEALLOCATE(X)
+                    IF(ALLOCATED(Y))    DEALLOCATE(Y)
+                    IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
+                    ierr = -1000
+                    RETURN
+                 END IF
                END DO
                CLOSE (20)
                !WRITE(6,*)'SUR_SPLINE: Array read correctly. Compute spline.'
                !C
-               !C Call IMSL routine to compute spline. Now use 501 points instead of 101.
+               !C Call the bicubic spline routine with the allocated X dimension.
                !C
-               iTmp2 = 501
-               CALL IBCCCU ( Z, X, NX, Y, NY, CSPL, iTmp2, WK, IER)
+               CALL IBCCCU ( Z, X, NX, Y, NY, CSPL, ic, WK, IER)
                IF (IER.EQ.132) THEN
                    WRITE(6,*)'SUR_SPLINE: Error: The X and/or Y array are/is not ordered properly.' 
                    WRITE(6,*)'            Please check data in '//trim(GfConvertStringArrToString(FILE_RIP))
                    !STOP
+                   IF(ALLOCATED(X))    DEALLOCATE(X)
+                   IF(ALLOCATED(Y))    DEALLOCATE(Y)
+                   IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
+                   ierr = -1000
                    return
                END IF
                !WRITE(6,*)'SUR_SPLINE: Spline succesfully completed.'
@@ -7831,18 +7988,19 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
             IERR = 0
             RETURN
         ELSE IF (IERR.EQ.-2) THEN !deallocate arrays
+            IF(ALLOCATED( X ))    DEALLOCATE(X)
             IF(ALLOCATED( Y ))    DEALLOCATE(Y)
             IF(ALLOCATED( CSPL )) DEALLOCATE(CSPL)
             RETURN
         ELSE 
             ! C
             ! C Compute the spline and derivatives at {x,y}. 
-            ! C Use 501 points maximum instead of 101 as earlier.
+            ! C Use the allocated X dimension for spline interpolation.
             ! C If there is an error in this calculation, set the SERR variable
             ! C to -9 to indicate this fact.
             ! C
             ! C      	CALL	DBCEVL (X,NX,Y,NY,CSPL,101,XIN,YIN,PDS,IER)
-            CALL DBCEVL (X,NX,Y,NY,CSPL,i501,XIN,YIN,PDS,IER)
+            CALL DBCEVL (X,NX,Y,NY,CSPL,IC,XIN,YIN,PDS,IER)
             ! C
             IF (IER.NE.0) THEN
                 IER = -9
@@ -8108,6 +8266,227 @@ End Subroutine fa_rotback
 ! C			c) RMIRRxx, if the mirror has been moved.
 ! C			d) PHASExx, phase of the rays
 ! C---
+#ifdef SHADOW_OPENMP
+  ! Deterministic specular/conic mirror path.  The loop writes one ray
+  ! column at a time; all scratch vectors are private to the OpenMP worker.
+  ! The legacy MIRROR1 path remains the reference implementation for every
+  ! option that can introduce shared state, random numbers, or extra output.
+  subroutine MIRROR1_PARALLEL_SAFE(RAY,AP,PHASE,I_WHICH,K_1,K_2,K_3,K_4,K_6, &
+                                   EFF_REF_S,EFF_REF_P)
+    implicit none
+
+    real(kind=skr), dimension(:,:), intent(inout) :: ray, ap, phase
+    integer(kind=ski), intent(in) :: i_which
+    integer(kind=ski), intent(inout) :: k_1,k_2,k_3,k_4,k_6
+    real(kind=skr), intent(inout) :: eff_ref_s,eff_ref_p
+
+    integer(kind=ski) :: itik, npoint_local, iflag, m_flag
+    logical :: active
+    real(kind=skr) :: tpar, testx, testy
+    real(kind=skr) :: xfirst, xsecon, yfirst, ysecon
+    real(kind=skr) :: a11,a12,a21,a22,as2,ap2,as_new,ap_new
+    real(kind=skr) :: phs,php,phts,phbs,phtp,phbp
+    real(kind=skr) :: sin_val,sin_ref,sin_brg,cos_pole,waven
+    real(kind=skr) :: ref_s,ref_p,phase_s,phase_p,depth_mfp_s,depth_mfp_p
+    real(kind=skr) :: delta_ref,theta_b
+    real(kind=skr), dimension(3) :: p_start,vvin,ppout,vnor,vtemp,vvout
+    real(kind=skr), dimension(3) :: as_vec,ap_vec,as_temp,ap_temp
+
+    npoint_local = size(ray,2)
+    xfirst = rwidx2
+    xsecon = rwidx1
+    yfirst = rlen2
+    ysecon = rlen1
+
+    k_1 = 0
+    k_2 = 0
+    k_3 = 0
+    k_4 = 0
+    k_6 = 0
+    eff_ref_s = 0.0D0
+    eff_ref_p = 0.0D0
+
+!$omp parallel do if(npoint_local >= shadow_omp_min_rays) &
+!$omp& default(none) shared(ray,ap,phase,npoint_local,i_which,ncol, &
+!$omp& xfirst,xsecon,yfirst,ysecon,f_convex,fhit_c,fshape, &
+!$omp& f_reflec,f_crystal,f_thick,z_vrs) &
+!$omp& private(iflag,m_flag,active,tpar,testx,testy,p_start,vvin,ppout, &
+!$omp& vnor,vtemp,vvout,as_vec,ap_vec,as_temp,ap_temp,a11,a12,a21,a22, &
+!$omp& as2,ap2,as_new,ap_new,phs,php,phts,phbs,phtp,phbp, &
+!$omp& sin_val,sin_ref,sin_brg,cos_pole,waven,ref_s,ref_p,phase_s,phase_p, &
+!$omp& depth_mfp_s,depth_mfp_p,delta_ref,theta_b) &
+!$omp& reduction(+:k_1,k_2,k_3,k_4,k_6,eff_ref_s,eff_ref_p)
+    do itik = 1,npoint_local
+      if (ray(10,itik) < 0.0D0) k_1 = k_1 + 1
+      if (ray(10,itik) >= 0.0D0) k_2 = k_2 + 1
+
+      active = (ray(10,itik) >= -1.0D6)
+      if (active) then
+        p_start = ray(1:3,itik)
+        vvin    = ray(4:6,itik)
+        as_vec  = ray(7:9,itik)
+        ap_vec  = ap(1:3,itik)
+
+        iflag = 1
+        call intercept(p_start,vvin,tpar,iflag)
+        if (iflag < 0) then
+          ray(1:11,itik) = 0.0D0
+          ray(10,itik) = -1.1D6*i_which
+          active = .false.
+        end if
+      end if
+
+      if (active) then
+        ppout = p_start + tpar*vvin
+
+        call normal(ppout,vnor)
+        call norm(vnor,vnor)
+        if (f_convex == 0) call scalar(vnor,-1.0D0,vnor)
+
+        phase(1,itik) = phase(1,itik) + tpar
+        call proj(vvin,vnor,vtemp)
+        vvout = vvin - 2.0D0*vtemp
+
+        ray(1:3,itik) = ppout
+        ray(4:6,itik) = vvout
+
+        if (fhit_c == 1) then
+          select case (fshape)
+          case (1)
+            testx = (ppout(1)-xfirst)*(xsecon-ppout(1))
+            testy = (ppout(2)-yfirst)*(ysecon-ppout(2))
+          case (2)
+            testx = ppout(1)**2/xfirst**2 + ppout(2)**2/yfirst**2 - 1.0D0
+            testx = -testx
+            testy = testx
+          case (3)
+            testx = ppout(1)**2/xfirst**2 + ppout(2)**2/yfirst**2 - 1.0D0
+            testx = -testx
+            testy = ppout(1)**2/xsecon**2 + ppout(2)**2/ysecon**2 - 1.0D0
+          case default
+            testx = 1.0D0
+            testy = 1.0D0
+          end select
+        else
+          testx = 1.0D0
+          testy = 1.0D0
+        end if
+
+        if (testx < 0.0D0 .or. testy < 0.0D0) then
+          ray(10,itik) = -1.1D4*i_which
+        end if
+
+        ! Transform the incoming polarization vectors into the local S/P
+        ! basis, exactly as the serial mirror path does when reflectivity is
+        ! disabled.  CROSS_M_FLAG avoids the legacy shared M_FLAG state.
+        call cross_m_flag(vvin,vnor,as_temp,m_flag)
+        call dot(as_vec,as_vec,as2)
+        call dot(ap_vec,ap_vec,ap2)
+        if (m_flag == 1) then
+          if (as2 /= 0.0D0) then
+            as_temp = as_vec
+          else
+            as_temp = ap_vec
+          end if
+        end if
+        call norm(as_temp,as_temp)
+        call cross(as_temp,vvin,ap_temp)
+        call norm(ap_temp,ap_temp)
+        call dot(as_vec,as_temp,a11)
+        call dot(ap_vec,as_temp,a12)
+        call dot(as_vec,ap_temp,a21)
+        call dot(ap_vec,ap_temp,a22)
+
+        phs = phase(2,itik)
+        php = phase(3,itik)
+        as_new = sqrt(abs(a11**2 + a12**2 + &
+                          2.0D0*a11*a12*cos(phs-php)))
+        ap_new = sqrt(abs(a21**2 + a22**2 + &
+                          2.0D0*a21*a22*cos(phs-php)))
+        call scalar(as_temp,as_new,as_vec)
+        call scalar(ap_temp,ap_new,ap_vec)
+        phts = a11*sin(phs) + a12*sin(php)
+        phbs = a11*cos(phs) + a12*cos(php)
+        phtp = a21*sin(phs) + a22*sin(php)
+        phbp = a21*cos(phs) + a22*cos(php)
+        call atan_2(phts,phbs,phs)
+        call atan_2(phtp,phbp,php)
+
+        if (f_reflec == 1) then
+          ! In the safe subset this is the deterministic perfect-crystal
+          ! path.  CRYSTAL data are loaded by MSETUP before this loop; the
+          ! calculation below only reads that state and returns per-ray
+          ! amplitudes/phases.
+          call dot(vvin,vnor,sin_val)
+          call dot(vvout,vnor,sin_ref)
+          if (f_thick == 1) then
+            call dot(vnor,z_vrs,cos_pole)
+          else
+            cos_pole = 1.0D0
+          end if
+          sin_val = abs(sin_val)
+          cos_pole = abs(cos_pole)
+          waven = ray(11,itik)
+          sin_brg = sin_val
+          if (sin_val*sin_ref <= 0.0D0) sin_ref = -sin_ref
+          call crystal(waven,sin_val,sin_ref,sin_brg,ref_s,ref_p, &
+                       phase_s,phase_p,depth_mfp_s,depth_mfp_p, &
+                       delta_ref,theta_b,ione)
+          call scalar(as_vec,ref_s,as_vec)
+          call scalar(ap_vec,ref_p,ap_vec)
+          php = php + phase_p
+          phs = phs + phase_s
+          eff_ref_s = eff_ref_s + ref_s**2
+          eff_ref_p = eff_ref_p + ref_p**2
+        end if
+
+        if (cos(phs) < 0.0D0) then
+          phs = phs - pi
+          call scalar(as_vec,-1.0D0,as_vec)
+        end if
+        if (cos(php) < 0.0D0) then
+          php = php - pi
+          call scalar(ap_vec,-1.0D0,ap_vec)
+        end if
+
+        ! Rebuild orthogonal output polarization vectors while preserving
+        ! their amplitudes.  This is the same final rotation used by
+        ! MIRROR1 and is independent for each ray.
+        call dot(as_vec,as_vec,as2)
+        call dot(ap_vec,ap_vec,ap2)
+        vvout = ray(4:6,itik)
+        call cross_m_flag(vvout,vnor,as_temp,m_flag)
+        if (m_flag == 1) then
+          if (as2 /= 0.0D0) then
+            as_temp = as_vec
+          else
+            as_temp = ap_vec
+          end if
+        end if
+        call norm(as_temp,as_temp)
+        call cross(as_temp,vvout,ap_temp)
+        call norm(ap_temp,ap_temp)
+        as_vec = as_temp*sqrt(as2)
+        ap_vec = ap_temp*sqrt(ap2)
+
+        if (ncol /= 18) then
+          as_vec = as_vec + ap_vec
+        else
+          ap(1:3,itik) = ap_vec
+        end if
+        ray(7:9,itik) = as_vec
+        phase(2,itik) = phs
+        phase(3,itik) = php
+      end if
+
+      if (ray(10,itik) >= 0.0D0) k_3 = k_3 + 1
+      if (ray(10,itik) < 0.0D0)  k_4 = k_4 + 1
+      if (ray(10,itik) < -1.0D6) k_6 = k_6 + 1
+    end do
+!$omp end parallel do
+  end subroutine MIRROR1_PARALLEL_SAFE
+#endif
+
 Subroutine MIRROR1 (RAY,AP,PHASE,I_WHICH)
 
         ! todo: remove implicits
@@ -8121,7 +8500,8 @@ Subroutine MIRROR1 (RAY,AP,PHASE,I_WHICH)
 	!DIMENSION 	RAY(12,N_DIM),RAY_CALL(7),PHASE(3,N_DIM)
 	dimension 	RAY_CALL(7)
      	!DIMENSION	CODLING(12,N_DIM),AP(3,N_DIM)
-     	dimension	CODLING(12,npoint)
+      	! Allocated only for the codling-slit output path.
+        real(kind=skr), allocatable :: CODLING(:,:)
 	DIMENSION 	VVIN(3),PPOUT(3),VTEMP(3),VNOR(3)
 	DIMENSION	VNORG(3),VVOUT(3)
      	DIMENSION	P_TRUE(3),P_NORM(3),P_START(3),P_TEMP(3)
@@ -8137,7 +8517,8 @@ Subroutine MIRROR1 (RAY,AP,PHASE,I_WHICH)
 	DIMENSION	PF_START(3),PF_VIN(3),PF_BNOR(3)
 	DIMENSION	PF_OUT(3),PFNORMAL(3)
 	!DIMENSION	ANGLE(4,N_DIM)
-	dimension	ANGLE(4,npoint)
+        ! Angle output is optional and otherwise needlessly costs 4*NPOINT.
+        real(kind=skr), allocatable :: ANGLE(:,:)
 	!INTEGER		SURFERR
 	integer(kind=ski)  :: SURFERR
 
@@ -8288,6 +8669,27 @@ Subroutine MIRROR1 (RAY,AP,PHASE,I_WHICH)
 ! C
 ! C Start the loop through the beam
 ! C
+        IF (FMIRR.EQ.6) THEN
+          ALLOCATE(CODLING(12,NPOINT),STAT=IERR)
+          IF (IERR.NE.0) CALL LEAVE('MIRROR','Unable to allocate codling work array',IERR)
+        END IF
+        IF (F_ANGLE.EQ.1) THEN
+          ALLOCATE(ANGLE(4,NPOINT),STAT=IERR)
+          IF (IERR.NE.0) CALL LEAVE('MIRROR','Unable to allocate angle work array',IERR)
+        END IF
+
+#ifdef SHADOW_OPENMP
+        IF (shadow_omp_mirror_safe()) THEN
+          WRITE(6,'(A,I0)') 'SHADOW_MIRROR: OpenMP safe kernel max_threads=', &
+               omp_get_max_threads()
+          CALL MIRROR1_PARALLEL_SAFE(RAY,AP,PHASE,I_WHICH,K_1,K_2,K_3,K_4,K_6, &
+                                     EFF_REF_S,EFF_REF_P)
+          GOTO 1100
+        ELSE
+          WRITE(6,'(A)') 'SHADOW_MIRROR: legacy serial kernel (safe subset not applicable)'
+        END IF
+#endif
+
 	DO 1099 ITIK=1,NPOINT
 
 
@@ -9706,6 +10108,7 @@ if (check_perp_comp( ray(4,itik), ray(5,itik), ray(6,itik), &
 end if
 
  1099	CONTINUE  ! end loop on number of rays
+1100	CONTINUE
 ! C
 ! C Kumakhov case skips the file writing ...
 ! C
@@ -9805,6 +10208,9 @@ end if
         CLOSE(55)
 	
 	END IF  ! write angle
+
+        IF (ALLOCATED(CODLING)) DEALLOCATE(CODLING)
+        IF (ALLOCATED(ANGLE)) DEALLOCATE(ANGLE)
 
 
 ! bugged......
@@ -12650,41 +13056,27 @@ SUBROUTINE RESTART18 (RAY18,NCOL1,NPOINT1) !,RAY,PHASE,AP)
         integer(kind=ski), intent(in) :: NPOINT1
         integer(kind=ski), intent(in) :: NCOL1
         real(kind=skr),dimension(18,NPOINT1),    intent(in out) :: RAY18
-        !real(kind=skr),dimension(NCOL1,NPOINT1), intent(in out) :: RAY
-        !real(kind=skr),dimension(3,NPOINT1),     intent(in out) :: PHASE, AP
-        real(kind=skr),dimension(NCOL1,NPOINT1)                  :: RAY
-        real(kind=skr),dimension(3,NPOINT1)                      :: PHASE, AP
+        ! RAY18 already contains the phase and polarization fields.  The
+        ! legacy wrapper allocated three additional NPOINT-sized arrays.
 
 !
 !       initialize
 !
-        RAY   = 0.0D0
-        PHASE = 0.0D0
-        AP    = 0.0D0
+        IF (NCOL1 < 18) RAY18(13:18,:) = 0.0D0
 !
 ! cp
 !
-        RAY(:,:)   = RAY18(1:NCOL1,:)
-        IF (NCOL1 == 18) THEN
-          PHASE(:,:) = RAY18(13:15,:)
-          AP(:,:)    = RAY18(16:18,:)
-        END IF
+        CALL RESTART(RAY18(1:NCOL1,:),RAY18(13:15,:),RAY18(16:18,:))
 
 !
 ! call the binded routine
 !
 
-	CALL RESTART(RAY,PHASE,AP)
 
 
 !
 ! cp back
 !
-        RAY18(1:NCOL1,:)  = RAY  
-        IF (NCOL1 == 18) THEN
-          RAY18(13:15,:) = PHASE
-          RAY18(16:18,:) = AP
-	END IF
 
 !TODO: remove, this is reduntant (for test)
 !        RAY(:,:)   = RAY18(1:NCOL1,:)
@@ -12719,42 +13111,27 @@ SUBROUTINE SCREEN18 (RAY18,NCOL1,NPOINT1, &
         integer(kind=ski), intent(in) :: NPOINT1,NCOL1
         integer(kind=ski), intent(in) :: i_what,i_element
         real(kind=skr),dimension(18,NPOINT1),    intent(in out) :: RAY18
-        !real(kind=skr),dimension(NCOL1,NPOINT1), intent(in out) :: RAY
-        !real(kind=skr),dimension(3,NPOINT1),     intent(in out) :: PHASE, AP
-        real(kind=skr),dimension(NCOL1,NPOINT1) :: RAY
-        real(kind=skr),dimension(3,NPOINT1)     :: PHASE, AP
-        integer(kind=ski)                                   :: i,j
+        ! Sections of RAY18 are passed directly below; no beam-sized copies.
 
 !
 !       initialize
 !
-        RAY   = 0.0D0
-        PHASE = 0.0D0
-        AP    = 0.0D0
+        IF (NCOL1 < 18) RAY18(13:18,:) = 0.0D0
 !
 ! cp
 !
-        RAY(:,:)   = RAY18(1:NCOL1,:)
-        IF (NCOL1 == 18) THEN
-          PHASE(:,:) = RAY18(13:15,:)
-          AP(:,:)    = RAY18(16:18,:)
-        END IF
+        CALL SCREEN(RAY18(1:NCOL1,:),RAY18(16:18,:),RAY18(13:15,:), &
+                    I_WHAT,I_ELEMENT)
 
 !
 ! call the binded routine
 !
 
-	CALL SCREEN(RAY,AP,PHASE,I_WHAT,I_ELEMENT)
 
 
 !
 ! cp back
 !
-        RAY18(1:NCOL1,:)  = RAY  
-        IF (NCOL1 == 18) THEN
-          RAY18(13:15,:) = PHASE
-          RAY18(16:18,:) = AP
-	END IF
 
 End Subroutine screen18
   
@@ -12782,41 +13159,25 @@ SUBROUTINE MIRROR18 (RAY18,NCOL1,NPOINT1, &
         integer(kind=ski), intent(in) :: NPOINT1,NCOL1
         integer(kind=ski), intent(in) :: i_which
         real(kind=skr),dimension(18,NPOINT1),    intent(in out) :: RAY18
-        !real(kind=skr),dimension(NCOL1,NPOINT1), intent(in out) :: RAY
-        !real(kind=skr),dimension(3,NPOINT1),     intent(in out) :: PHASE, AP
-        real(kind=skr),dimension(NCOL1,NPOINT1) :: RAY
-        real(kind=skr),dimension(3,NPOINT1)     :: PHASE, AP
-        integer(kind=ski)                                   :: i,j
+        ! Sections of RAY18 are passed directly below; no beam-sized copies.
 
 !
 !       initialize
 !
-        RAY   = 0.0D0
-        PHASE = 0.0D0
-        AP    = 0.0D0
+        IF (NCOL1 < 18) RAY18(13:18,:) = 0.0D0
 !
 ! cp
 !
-        RAY(:,:)   = RAY18(1:NCOL1,:)
-        IF (NCOL1 == 18) THEN
-          PHASE(:,:) = RAY18(13:15,:)
-          AP(:,:)    = RAY18(16:18,:)
-        END IF
+        CALL MIRROR1(RAY18(1:NCOL1,:),RAY18(16:18,:),RAY18(13:15,:),I_WHICH)
 
 !
 ! call the binded routine
 !
 
-	CALL MIRROR1(RAY,AP,PHASE,I_WHICH)
 
 !
 ! cp back
 !
-        RAY18(1:NCOL1,:)  = RAY  
-        IF (NCOL1 == 18) THEN
-          RAY18(13:15,:) = PHASE
-          RAY18(16:18,:) = AP
-	END IF
 
 End Subroutine MIRROR18
   
@@ -12842,42 +13203,26 @@ SUBROUTINE IMAGE18 (RAY18,NCOL1,NPOINT1, i_what)
         integer(kind=ski), intent(in) :: NPOINT1,NCOL1
         integer(kind=ski), intent(in) :: i_what
         real(kind=skr),dimension(18,NPOINT1),    intent(in out) :: RAY18
-        !real(kind=skr),dimension(NCOL1,NPOINT1), intent(in out) :: RAY
-        !real(kind=skr),dimension(3,NPOINT1),     intent(in out) :: PHASE, AP
-        real(kind=skr),dimension(NCOL1,NPOINT1) :: RAY
-        real(kind=skr),dimension(3,NPOINT1)     :: PHASE, AP
-        integer(kind=ski)                       :: i,j
+        ! Sections of RAY18 are passed directly below; no beam-sized copies.
 
 !
 !       initialize
 !
-        RAY   = 0.0D0
-        PHASE = 0.0D0
-        AP    = 0.0D0
+        IF (NCOL1 < 18) RAY18(13:18,:) = 0.0D0
 !
 ! cp
 !
-        RAY(:,:)   = RAY18(1:NCOL1,:)
-        IF (NCOL1 == 18) THEN
-          PHASE(:,:) = RAY18(13:15,:)
-          AP(:,:)    = RAY18(16:18,:)
-        END IF
+        CALL IMAGE1(RAY18(1:NCOL1,:),RAY18(16:18,:),RAY18(13:15,:),I_WHAT)
 
 !
 ! call the binded routine
 !
 
-        CALL IMAGE1(RAY,AP,PHASE,I_WHAT)
 
 
 !
 ! cp back
 !
-        RAY18(1:NCOL1,:)  = RAY  
-        IF (NCOL1 == 18) THEN
-          RAY18(13:15,:) = PHASE
-          RAY18(16:18,:) = AP
-        END IF
 
 End Subroutine image18
 
@@ -12958,9 +13303,16 @@ SUBROUTINE TraceOE (oeType,ray18,npoint1,icount) bind(C,NAME="TraceOE")
 
         integer(kind=ski),                     intent(in) :: npoint1,icount
         real(kind=skr),dimension(18,npoint1),  intent(in out) :: ray18
-	type (poolOE),                         intent(in out) :: oeType
+        type (poolOE),                         intent(in out) :: oeType
 
         integer(kind=ski)      :: i,ncol1
+        logical                :: reuse_setup
+        real(kind=skr)         :: t0,t_stage,t_setup,t_restart,t_screen1
+        real(kind=skr)         :: t_mirror,t_screen2,t_image,t_total
+
+        t0 = shadow_wall_time()
+        t_setup = 0.0D0
+        reuse_setup = shadow_trace_reuse_setup .and. shadow_trace_setup_ready
 
 
 	if(ncol.ne.0) then
@@ -12969,15 +13321,16 @@ SUBROUTINE TraceOE (oeType,ray18,npoint1,icount) bind(C,NAME="TraceOE")
 		ncol1 = 18
 	endif
 
-        call reset
+        if (.not.reuse_setup) call reset
 
         ! put variables of oe into global (ex-common blocks)
-	call PoolOEToGlobal(oeType)
+	if (.not.reuse_setup) call PoolOEToGlobal(oeType)
 
 	NPOINT	= NPOINT1 ! overwrite the read NPOINT
 	NCOL	= NCOL1   ! overwrite the read NCOL
 
 
+	IF (.NOT.reuse_setup) THEN
 	! C
 	! C Defines the source parameters
 	! C
@@ -12994,21 +13347,27 @@ SUBROUTINE TraceOE (oeType,ray18,npoint1,icount) bind(C,NAME="TraceOE")
 	! C Compute the mirror, if needed
 	! C
 	CALL MSETUP (ICOUNT)
+        t_setup = shadow_wall_time() - t0
+	END IF
+	shadow_trace_setup_ready = .true.
 
 	! C
 	! C This call rotates the last RAY file in the new MIRROR reference
 	! C frame
 	! C
 	!!CALL RESTART (RAY,PHASE,AP)
+        t_stage = shadow_wall_time()
 	CALL RESTART18 (RAY18,NCOL1,NPOINT1)
+        t_restart = shadow_wall_time() - t_stage
 	! C
 	! C Check if any screens are present ahead of the mirror.
 	! C
-     	DO  I=1,N_SCREEN
+      	DO  I=1,N_SCREEN
      	  IF (F_SCREEN.EQ.1.AND.I_SCREEN(I).EQ.1)  &
        	  !CALL  SCREEN (RAY,AP,PHASE,I,ICOUNT)
        	  CALL  SCREEN18 (RAY18,NCOL1,NPOINT1,I,ICOUNT)
 	END DO
+        t_screen1 = shadow_wall_time() - t_stage - t_restart
 	! C
 	! C Computes now the intersections onto the mirror and the new rays
 	! C
@@ -13017,7 +13376,7 @@ SUBROUTINE TraceOE (oeType,ray18,npoint1,icount) bind(C,NAME="TraceOE")
 	      i = 0
 	      CALL LEAVE ('KUMAKHOV','Not yet implemented in Shadow3',i)
 
-	ELSE
+        ELSE
 		!!CALL MIRROR1 (RAY,AP,PHASE,ICOUNT)
 		CALL MIRROR18(RAY18,NCOL1,NPOINT1,ICOUNT)
                 ! writes mirr.xxB (if wanted)
@@ -13026,19 +13385,22 @@ SUBROUTINE TraceOE (oeType,ray18,npoint1,icount) bind(C,NAME="TraceOE")
                 !CALL beamWrite(RAY18,iErr,NCOL,NPOINT,trim(ffile)//'B')
                 !IF (IERR.NE.0) CALL LEAVE ('TRACE3','Error writing MIRR',IERR)
         END IF
+        t_mirror = shadow_wall_time() - t_stage - t_restart - t_screen1
 	! C
 	! C Computes other screens and stops.
 	! C
-     	DO  I=1,N_SCREEN
+      	DO  I=1,N_SCREEN
      	  IF (F_SCREEN.EQ.1.AND.I_SCREEN(I).EQ.0)  &
      	  !!CALL  SCREEN (RAY,AP,PHASE,I,ICOUNT)
      	  CALL  SCREEN18 (RAY18,NCOL1,NPOINT1,I,ICOUNT)
 	END DO
+        t_screen2 = shadow_wall_time() - t_stage - t_restart - t_screen1 - t_mirror
 	! C
 	! C Computes the intersections on the image plane
 	! C
 	!!CALL IMAGE1 (RAY,AP,PHASE,ICOUNT)
 	CALL IMAGE18 (RAY18,NCOL1,NPOINT1,ICOUNT)
+        t_image = shadow_wall_time() - t_stage - t_restart - t_screen1 - t_mirror - t_screen2
 
        !
        ! deallocate arrays
@@ -13052,6 +13414,18 @@ SUBROUTINE TraceOE (oeType,ray18,npoint1,icount) bind(C,NAME="TraceOE")
 
 	! cp global variables in input/output type
 	call GlobalToPoolOE(oeType)
+
+        t_total = shadow_wall_time() - t0
+#ifdef SHADOW_OPENMP
+        write(6,'(A,I0,A,I0)') 'SHADOW_OPENMP: compiled=1 max_threads=', &
+             omp_get_max_threads(),' rays=',NPOINT1
+#else
+        write(6,'(A,I0,A,I0)') 'SHADOW_OPENMP: compiled=0 max_threads=1 rays=',NPOINT1
+#endif
+        write(6,'(A,F12.6,A,F12.6,A,F12.6,A,F12.6,A,F12.6,A,F12.6,A,F12.6)') &
+             'SHADOW_TIMING: total=',t_total,' setup=',t_setup, &
+             ' restart=',t_restart,' screen_pre=',t_screen1, &
+             ' mirror=',t_mirror,' screen_post=',t_screen2,' image=',t_image
 
 End Subroutine traceoe
 
@@ -13759,4 +14133,3 @@ real(kind=skr) FUNCTION check_perp_comp (v11,v12,v13,  v21,v22,v23, v31,v32,v33 
 End Function check_perp_comp
 
 End Module shadow_kernel
-
