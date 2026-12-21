@@ -76,6 +76,7 @@ Module shadow_PreProcessors
 SUBROUTINE PRESURFACE
 
     use, intrinsic :: iso_fortran_env, only: int64
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_quiet_nan
     implicit none
     character(len=sklen) :: inFile,outFile
 
@@ -98,6 +99,8 @@ SUBROUTINE PRESURFACE
         return
         !STOP
     END IF
+    NX = 0
+    NY = 0
     READ (20,*,IOSTAT=IERR) NX, NY
     IF (IERR.NE.0) THEN
         WRITE(6,*) 'Error: PRESURFACE: Cannot read mesh dimensions.'
@@ -132,7 +135,11 @@ SUBROUTINE PRESURFACE
         return
     END IF
     X = 0.0_skr
-    Z = 0.0_skr
+    X(1:NX) = ieee_value(0.0_skr,ieee_quiet_nan)
+    Y = ieee_value(0.0_skr,ieee_quiet_nan)
+    Z = ieee_value(0.0_skr,ieee_quiet_nan)
+    ! Do not write uninitialized padding to the legacy 501-column records.
+    CSPL = 0.0_skr
 
     WRITE(6,*)'Setting up ',NX,' by ',NY,' array.'
     !C
@@ -156,6 +163,15 @@ SUBROUTINE PRESURFACE
         END IF
     END DO
     CLOSE(20)
+    IF (.NOT.ALL(ieee_is_finite(X(1:NX))).OR..NOT.ALL(ieee_is_finite(Y)).OR. &
+        .NOT.ALL(ieee_is_finite(Z(1:NX,:)))) THEN
+        WRITE(6,*) 'Error: PRESURFACE: Missing or nonfinite mesh values.'
+        RETURN
+    END IF
+    IF (ANY(X(2:NX)<=X(1:NX-1)).OR.ANY(Y(2:NY)<=Y(1:NY-1))) THEN
+        WRITE(6,*) 'Error: PRESURFACE: X and Y must increase strictly.'
+        RETURN
+    END IF
     WRITE(6,*)'Array read correctly. Compute spline.'
     !C
     !C Call the bicubic spline routine with the allocated X dimension.

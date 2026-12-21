@@ -1832,7 +1832,7 @@ END FUNCTION RAND_PENELOPE
         SUBROUTINE ZRPOLY (A,NDEG,Z,IER)
 ! C                                  SPECIFICATIONS FOR ARGUMENTS
         INTEGER(kind=ski)      NDEG, IER
-        REAL(kind=skr)     A(1),Z(1)
+        REAL(kind=skr)     A(NDEG+1),Z(2*NDEG)
 ! C                                  SPECIFICATIONS FOR LOCAL VARIABLES
         INTEGER(kind=ski)       N,NN,J,JJ,I,NM1,ICNT,N2,L,NZ,NPI
         INTEGER(kind=ski)       :: i20=20
@@ -1846,6 +1846,7 @@ END FUNCTION RAND_PENELOPE
         LOGICAL              ZEROK
         COMMON /ZRPQLJ/      P,QP,RK,QK,SVK,SR,SI,U,V,RA,RB,C,D,A1,A2,A3,A6, &
                   A7,E,F,G,H,SZR,SZI,RLZR,RLZI,ETA,ARE,RMRE,N,NN
+!$omp threadprivate(/ZRPQLJ/)
 ! C                                  THE FOLLOWING STATEMENTS SET MACHINE
 ! C                                    CONSTANTS USED IN VARIOUS PARTS OF
 ! C                                    THE PROGRAM. THE MEANING OF THE
@@ -2145,6 +2146,7 @@ END FUNCTION RAND_PENELOPE
        LOGICAL              VPASS,SPASS,VTRY,STRY
        COMMON /ZRPQLJ/      P,QP,RK,QK,SVK,SR,SI,U,V,RA,RB,C,D,A1,A2,A3,A6, &
                           A7,E,F,G,H,SZR,SZI,RLZR,RLZI,ETA,ARE,RMRE,N,NN
+!$omp threadprivate(/ZRPQLJ/)
        DATA                 ZERO/0.0D0/
 ! C                                  FIRST EXECUTABLE STATEMENT           
        NZ = 0
@@ -2300,6 +2302,7 @@ END FUNCTION RAND_PENELOPE
        LOGICAL              TRIED
        COMMON /ZRPQLJ/      P,QP,RK,QK,SVK,SR,SI,U,V,RA,RB,C,D,A1,A2,A3,A6, &
                           A7,E,F,G,H,SZR,SZI,RLZR,RLZI,ETA,ARE,RMRE,N,NN
+!$omp threadprivate(/ZRPQLJ/)
        DATA                 ZERO,PT01,ONE/0.0D0,0.01D0,1.0D0/
 ! C                                  FIRST EXECUTABLE STATEMENT           
        NZ = 0
@@ -2420,6 +2423,7 @@ END FUNCTION RAND_PENELOPE
                           PV,RKV,T,S,ZERO,PT001
        COMMON /ZRPQLJ/      P,QP,RK,QK,SVK,SR,SI,U,V,RA,RB,C,D,A1,A2,A3,A6, &
                           A7,E,F,G,H,SZR,SZI,RLZR,RLZI,ETA,ARE,RMRE,N,NN
+!$omp threadprivate(/ZRPQLJ/)
        DATA                 ZERO/0.0D0/,PT001/0.001D0/
 ! C                                  VARIABLE-SHIFT H POLYNOMIAL          
 ! C                                    ITERATION FOR A REAL ZERO SSS -    
@@ -2544,6 +2548,7 @@ END FUNCTION RAND_PENELOPE
                           A6,A7,E,F,G,H,SZR,SZI,RLZR,RLZI
        COMMON /ZRPQLJ/      P,QP,RK,QK,SVK,SR,SI,U,V,RA,RB,C,D,A1,A2,A3,A6, &
                           A7,E,F,G,H,SZR,SZI,RLZR,RLZI,ETA,ARE,RMRE,N,NN
+!$omp threadprivate(/ZRPQLJ/)
 ! C                                  THIS ROUTINE CALCULATES SCALAR       
 ! C                                    QUANTITIES USED TO COMPUTE THE     
 ! C                                    NEXT K POLYNOMIAL AND NEW          
@@ -2627,6 +2632,7 @@ END FUNCTION RAND_PENELOPE
                           A6,A7,E,F,G,H,SZR,SZI,RLZR,RLZI,TEMP,ZERO
        COMMON /ZRPQLJ/      P,QP,RK,QK,SVK,SR,SI,U,V,RA,RB,C,D,A1,A2,A3,A6, &
                           A7,E,F,G,H,SZR,SZI,RLZR,RLZI,ETA,ARE,RMRE,N,NN
+!$omp threadprivate(/ZRPQLJ/)
        DATA                 ZERO/0.0D0/
 ! C                                  COMPUTES THE NEXT K POLYNOMIALS      
 ! C                                    USING SCALARS COMPUTED IN ZRPQLE   
@@ -2703,6 +2709,7 @@ END FUNCTION RAND_PENELOPE
                           A4,A5,B1,B2,C1,C2,C3,C4,TEMP,ZERO
        COMMON /ZRPQLJ/      P,QP,RK,QK,SVK,SR,SI,U,V,RA,RB,C,D,A1,A2,A3,A6, &
                           A7,E,F,G,H,SZR,SZI,RLZR,RLZI,ETA,ARE,RMRE,N,NN
+!$omp threadprivate(/ZRPQLJ/)
        DATA                 ZERO/0.0D0/
 ! C                                  COMPUTE NEW ESTIMATES OF THE         
 ! C                                    QUADRATIC COEFFICIENTS USING THE   
@@ -2949,7 +2956,7 @@ END FUNCTION RAND_PENELOPE
         SUBROUTINE DBCEVL (X,NX,Y,NY,C,IC,XL,YL,PDS,IER)
 ! C                                  SPECIFICATIONS FOR ARGUMENTS         
      INTEGER(kind=ski)  :: NX,NY,IC,IER
-       REAL(kind=skr)     :: X(1),Y(1),C(2,IC,1),XL,YL,PDS(6)
+       REAL(kind=skr)     :: X(NX),Y(NY),C(2,IC,2*NY),XL,YL,PDS(6)
 ! C                                  SPECIFICATIONS FOR LOCAL VARIABLES   
        INTEGER(kind=ski)  :: I,J,K,KM1,KP1,KP2,LXPL,LX,LY,L,LXP1
        INTEGER(kind=ski)  :: WARNINGDISPLAY=0
@@ -3202,9 +3209,9 @@ END FUNCTION RAND_PENELOPE
 !C                                                                       
 SUBROUTINE IBCCCU (F,X,NX,Y,NY,C,IC,WK,IER)                       
       integer(kind=ski) :: NX,NY,IC,IER,iTmp,iTmp2
-      real(kind=skr),dimension(1)      :: X,Y,WK
-      real(kind=skr),dimension(IC,1)   :: F
-      real(kind=skr),dimension(2,IC,1) :: C
+      real(kind=skr) :: X(NX),Y(NY),WK(*)
+      real(kind=skr),dimension(IC,NY) :: F
+      real(kind=skr),dimension(2,IC,2,NY) :: C
 !C                                  SPECIFICATIONS FOR LOCAL VARIABLES   
       integer(kind=ski) :: IWK
 !C                                  FIRST EXECUTABLE STATEMENT           
@@ -3259,9 +3266,9 @@ SUBROUTINE IBCDCU (TAU,GTAU,N,M,W,VS,IC1,IC2,IER)
 !C                                  SPECIFICATIONS FOR ARGUMENTS         
       integer(kind=ski) :: N,M,IC1,IC2,IER                                
       real(kind=skr),dimension(N)      :: TAU
-      real(kind=skr),dimension(IC1,1)  :: GTAU
+      real(kind=skr),dimension(IC1,M) :: GTAU
       real(kind=skr),dimension(N,2)    :: W
-      real(kind=skr),dimension(IC2,2,2):: VS
+      real(kind=skr),dimension(IC2,2,N) :: VS
 !C                                  SPECIFICATIONS FOR LOCAL VARIABLES   
       integer(kind=ski) :: I,JJ,JM1,JP1,J,K,LIM,LL,LP1,NM1
       real(kind=skr) :: AA,BB,C1,C2,CC,DD,DTAU,G,H,RATIO,U,XILIM       

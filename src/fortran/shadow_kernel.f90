@@ -34,6 +34,9 @@ Module shadow_kernel
 	use shadow_roughness
 	use shadow_globaldefinitions !, only : ski, skr, skc
 #ifdef SHADOW_OPENMP
+#ifndef _OPENMP
+#error "SHADOW_OPENMP requires OpenMP compilation of all Fortran units"
+#endif
 	use omp_lib
 #endif
 
@@ -52,7 +55,7 @@ Module shadow_kernel
 	parameter (i201=201)
 
 #ifdef SHADOW_OPENMP
-	integer(kind=ski), parameter :: shadow_omp_min_rays = 2048
+	integer(kind=ski), parameter :: shadow_omp_min_rays = 50000000_ski
 #endif
 
   ! Optional state reuse for applications that call TraceOE repeatedly on
@@ -500,8 +503,14 @@ Contains
   ! the direct OpenMP kernel when the selected OE is a deterministic
   ! specular mirror.  Other physical models continue through MIRROR1.
   logical function shadow_omp_mirror_safe()
+    character(len=8) :: legacy
+    integer :: stat
     shadow_omp_mirror_safe = .false.
+    ! Diagnostic reference path, selected once per element, outside the team.
+    call get_environment_variable('SHADOW_OMP_LEGACY',legacy,status=stat)
+    if (stat == 0 .and. legacy == '1') return
 
+    if (npoint < shadow_omp_min_rays) return
     if (f_refrac     /= 0) return
     if (f_reflec     /= 0 .and. (f_reflec /= 1 .or. f_crystal /= 1)) return
     if (f_grating    /= 0) return
@@ -509,16 +518,24 @@ Contains
     if (f_mosaic     /= 0) return
     if (f_johansson  /= 0) return
     if (f_roughness  /= 0) return
-    if (f_ripple     /= 0) return
+    if (f_ripple /= 0) then
+      if (f_ripple /= 1 .or. (f_g_s /= 0 .and. f_g_s /= 2)) return
+    end if
     if (f_facet      /= 0) return
     if (f_segment    /= 0) return
     if (f_koma       /= 0) return
-    if (f_angle      /= 0) return
-    if (f_move       /= 0) return
+    if (f_angle /= 0 .and. f_angle /= 1) return
+    if (f_move /= 0 .and. f_move /= 1) return
 
-    ! INTERCEPT is read-only for these conic cases.  The torus and general
-    ! polynomial paths use larger legacy solvers and remain serial here.
-    if (fmirr /= 1 .and. fmirr /= 2 .and. fmirr /= 4 .and. fmirr /= 5) return
+    ! ROT_FOR and ROT_BACK bracket either kernel. ANGLE is emitted after the join.
+    ! 7 and 10 use the same quadric solver. The torus solver uses thread-local
+    ! /ZRPQLJ/ in every unit, including its helper routines.
+    select case (fmirr)
+    case (1:5,7,10)
+      if (fmirr == 3 .and. (f_torus < 0 .or. f_torus > 3)) return
+    case default
+      return
+    end select
 
     shadow_omp_mirror_safe = .true.
   end function shadow_omp_mirror_safe
@@ -1562,6 +1579,13 @@ END SUBROUTINE CRYSTAL_FH
 
 
 
+            ! CRYSTAL_FH leaves its outputs undefined outside the table.
+            if (phot < xtal%energy(1) .or. phot > xtal%energy(xtal%npoint)) then
+               r_s=0.0_skr; r_p=0.0_skr; phase_s=0.0_skr; phase_p=0.0_skr
+               depht_mfp_s=0.0_skr; depht_mfp_p=0.0_skr
+               delta_ref=0.0_skr; theta_b=0.0_skr
+               return
+            end if
             call CRYSTAL_FH(0, xtal, PHOT, THETA, &                      ! inputs
                         FH,FH_BAR,F_0,PSI_H,PSI_HBAR,PSI_0,REFRAC,STRUCT)
 
@@ -2886,7 +2910,7 @@ END SUBROUTINE CRYSTAL_FH
     
     real(kind=skr),dimension(3),intent(in) :: xin,vin
     real(kind=skr),intent(out)             :: tpar
-    integer(kind=ski),intent(out)          :: iflag
+    integer(kind=ski),intent(inout)        :: iflag
     real(kind=skr)                         :: AA,BB,CC,DETER,DENOM,TPAR1,TPAR2
 
     ! C
@@ -3108,12 +3132,14 @@ END SUBROUTINE CRYSTAL_FH
     ! srio danger
     !     	CALL 	ZRPOLY (COEFF,4,H_OUTPUT,IER)
     CALL ZRPOLY (COEFF,ifour,H_OUTPUT88,IER)
-    IF (IER.NE.0) WRITE(6,*)'Watch out: error in ZRPOLY',IER
+    IF (IER.NE.0) THEN
+       I_RES = -1
+       RETURN
+    END IF
     DO 91 I = 1,4
        TEST1(I)	= DIMAG( H_OUTPUT(I) )
 91  CONTINUE
-    CHECK 	= TEST1(1)*TEST1(2)*TEST1(3)*TEST1(4)
-    IF (CHECK.NE.0.0D0) THEN
+    IF (ALL(TEST1 /= 0.0D0)) THEN
        ! C all the solutions are complex; the beam is completely out of
        ! C of the mirror.
        I_RES	= -1
@@ -3160,6 +3186,10 @@ END SUBROUTINE CRYSTAL_FH
           ! C
           ! C Sort the real intercept in ascending order.
           ! C
+       IF (N_TEST == 0) THEN
+          I_RES = -1
+          RETURN
+       END IF
        DO 31 I = 1, N_TEST
           IMIN	= I
           AMIN	= TEST2(I)
@@ -4215,7 +4245,7 @@ SUBROUTINE READPOLY (INFILE, IERR)
 ! C			b) MSETxx, xx being the OE number
 ! C
 ! C---
-      SUBROUTINE MSETUP (IWHICH)
+      SUBROUTINE MSETUP (IWHICH, SURFACE_STATUS)
 
         ! todo: remove implicits
   implicit real(kind=skr) (a-e,g-h,o-z)
@@ -4225,6 +4255,8 @@ SUBROUTINE READPOLY (INFILE, IERR)
      			RNCEN(3),RTCEN(3), &
      			VI_DIV(3),VS_DIV(3),V_CENTER(3)
 	INTEGER(KIND=ski)	SERR
+        integer(kind=ski), optional, intent(out) :: SURFACE_STATUS
+        if (present(SURFACE_STATUS)) SURFACE_STATUS = 0
 ! C
      	WRITE(6,*) 'Call to MSETUP'
      	CALL	FNAME	(FFILE,'mset',IWHICH,izero)
@@ -4731,6 +4763,10 @@ IF (FMIRR.NE.10) CCC=0.0D0
 	IFLAG	= -1
 	SERR    = 0
 	CALL	SUR_SPLINE	(XIN,YIN,ZOUT,VIN,IFLAG,SERR)
+        IF (IFLAG.NE.0) THEN
+           WRITE(6,*) 'SUR_SPLINE: cannot load surface ',trim(GfConvertStringArrToString(FILE_RIP))
+           IF (PRESENT(SURFACE_STATUS)) SURFACE_STATUS = IFLAG
+        END IF
 	
 	  ELSE
 ! C
@@ -5902,6 +5938,7 @@ SUBROUTINE RESET
 
 implicit none
 integer(kind=ski)  :: i,j
+character(len=sklen), parameter :: no_filename = 'NONE SPECIFIED'
 
 !DONE: implicit none  In fact, the implicit here is useless, 
 !                     only the common variables are affected!
@@ -5977,8 +6014,8 @@ DO 11 I=1,10
     K_SLIT(I) = 0
     I_STOP(I) = 0
     I_ABS(I) = 0
-    FILE_ABS(:,I) = GfConvertStringToStringArr('NONE SPECIFIED')
-    FILE_SCR_EXT(:,I) = GfConvertStringToStringArr('NONE SPECIFIED')
+    FILE_ABS(:,I) = GfConvertStringToStringArr(no_filename)
+    FILE_SCR_EXT(:,I) = GfConvertStringToStringArr(no_filename)
 11 CONTINUE
 ! C
 ! C  SYSTEM block
@@ -7791,6 +7828,7 @@ End Subroutine setsour
 SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
 
         use, intrinsic :: iso_fortran_env, only: int64
+        use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_quiet_nan
 
 ! C This routine now takes an additional parameter SERR which indiates
 ! C whether errors occur when calculating the ray's intersection with the
@@ -7819,8 +7857,9 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
         !DIMENSION       VVOUT(3)
      	real(kind=skr),dimension(3) ::  vvout
         ! new to access directly data file (before presirface) srio@esrf.eu 20150227
-        logical :: lTrueFalse
-        character(len=sklen) :: stmp
+        integer(kind=ski) :: marker
+        integer(int64) :: file_bytes
+        character(len=sklen) :: mesh_path
 	real(kind=skr),dimension(:,:),allocatable :: Z
 	real(kind=skr),dimension(:),allocatable   :: wk
         integer(kind=ski) :: i,j,ic,nw,ier
@@ -7839,17 +7878,26 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
             IF(ALLOCATED(X))    DEALLOCATE(X)
             IF(ALLOCATED(Y))    DEALLOCATE(Y)
             IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
-            ! C 
-            ! C Replace OPEN calls with library routine FOPENR()
-            ! C	  CALL FOPENR(20, FILE_RIP, 'UNFORMATTED', IFERR, IOSTAT)
-            ! C
-            inquire( file = GfConvertStringArrToString(file_rip), exist=lTrueFalse, formatted=stmp)
-            if (lTruefalse .eqv. .false.) then
-                print *,'SUR_SPLINE: Error: File not found: '//trim(GfConvertStringArrToString(FILE_RIP))
-                ierr = -1000
-                return
-            endif
-            if (trim(stmp) .ne. "FORMATTED") then 
+            ! INQUIRE(FORMATTED=...) reports allowed access, not the data format.
+            ! The native sequential PRESURFACE file starts with a four-byte
+            ! record marker for two C_INT values. Plain text starts with NX, NY.
+            mesh_path = GfConvertStringArrToString(FILE_RIP)
+            OPEN(20,FILE=mesh_path,STATUS='OLD',ACTION='READ',ACCESS='STREAM', &
+                 FORM='UNFORMATTED',IOSTAT=iErr)
+            IF (iErr.NE.0) THEN
+               ierr = -1000
+               RETURN
+            END IF
+            INQUIRE(UNIT=20,SIZE=file_bytes)
+            READ(20,IOSTAT=iErr) marker
+            CLOSE(20)
+            IF (iErr.NE.0) THEN
+               ierr = -1000
+               RETURN
+            END IF
+            NX = 0
+            NY = 0
+            IF (marker.EQ.8) THEN
                OPEN  (20, FILE=GfConvertStringArrToString(FILE_RIP), STATUS='OLD', &
                       FORM='UNFORMATTED', IOSTAT=iErr)
                IF (iErr.NE.0) THEN
@@ -7868,6 +7916,13 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
                    RETURN
                END IF
                ic = max(nx,501)
+               ! Check the minimum file length before allocating from a
+               ! binary header. Division avoids an overflowing byte count.
+               IF (int(ic,int64)*NY > (file_bytes-32_int64-8_int64*(int(ic,int64)+NY))/32_int64) THEN
+                   CLOSE(20)
+                   ierr = -1000
+                   RETURN
+               END IF
                allocate(X(ic),Y(NY),CSPL(2,ic,2,NY),stat=iErr)
                IF (iErr.NE.0) THEN
                    IF(ALLOCATED(X))    DEALLOCATE(X)
@@ -7892,9 +7947,7 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
                    RETURN
                END IF
                CLOSE (20)
-            endif
-
-            if (trim(stmp) .eq. "FORMATTED") then 
+            ELSE
                !
                ! compute "on the fly" the spline as presurface has not been used. 
                ! This part has been copied from shadow_preprocessors->presurface
@@ -7944,7 +7997,9 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
                   RETURN
                END IF
                X = 0.0_skr
-               Z = 0.0_skr
+               X(1:NX) = ieee_value(0.0_skr,ieee_quiet_nan)
+               Y = ieee_value(0.0_skr,ieee_quiet_nan)
+               Z = ieee_value(0.0_skr,ieee_quiet_nan)
                READ (20,*,IOSTAT=iErr) (Y(I),I=1,NY)
                IF (iErr.NE.0) THEN
                   CLOSE(20)
@@ -7966,25 +8021,41 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
                  END IF
                END DO
                CLOSE (20)
-               !WRITE(6,*)'SUR_SPLINE: Array read correctly. Compute spline.'
-               !C
-               !C Call the bicubic spline routine with the allocated X dimension.
-               !C
-               CALL IBCCCU ( Z, X, NX, Y, NY, CSPL, ic, WK, IER)
-               IF (IER.EQ.132) THEN
-                   WRITE(6,*)'SUR_SPLINE: Error: The X and/or Y array are/is not ordered properly.' 
-                   WRITE(6,*)'            Please check data in '//trim(GfConvertStringArrToString(FILE_RIP))
-                   !STOP
-                   IF(ALLOCATED(X))    DEALLOCATE(X)
-                   IF(ALLOCATED(Y))    DEALLOCATE(Y)
-                   IF(ALLOCATED(CSPL)) DEALLOCATE(CSPL)
-                   ierr = -1000
-                   return
+            END IF
+
+            IF (.NOT.ALL(ieee_is_finite(X(1:NX))).OR..NOT.ALL(ieee_is_finite(Y))) THEN
+               WRITE(6,*) 'SUR_SPLINE: Missing or nonfinite coordinates.'
+               DEALLOCATE(X,Y,CSPL)
+               ierr = -1000
+               RETURN
+            END IF
+            IF (ANY(X(2:NX)<=X(1:NX-1)).OR.ANY(Y(2:NY)<=Y(1:NY-1))) THEN
+               WRITE(6,*) 'SUR_SPLINE: X and Y must increase strictly.'
+               DEALLOCATE(X,Y,CSPL)
+               ierr = -1000
+               RETURN
+            END IF
+            IF (ALLOCATED(Z)) THEN
+               IF (.NOT.ALL(ieee_is_finite(Z(1:NX,:)))) THEN
+                  WRITE(6,*) 'SUR_SPLINE: Missing or nonfinite surface heights.'
+                  DEALLOCATE(X,Y,CSPL)
+                  ierr = -1000
+                  RETURN
                END IF
-               !WRITE(6,*)'SUR_SPLINE: Spline succesfully completed.'
-
-            endif
-
+               CALL IBCCCU(Z,X,NX,Y,NY,CSPL,IC,WK,IER)
+               IF (IER.NE.0) THEN
+                  WRITE(6,*) 'SUR_SPLINE: Spline computation failed, status ',IER
+                  DEALLOCATE(X,Y,CSPL)
+                  ierr = -1000
+                  RETURN
+               END IF
+            END IF
+            IF (.NOT.ALL(ieee_is_finite(CSPL(:,1:NX,:,:)))) THEN
+               WRITE(6,*) 'SUR_SPLINE: Invalid spline coefficients.'
+               DEALLOCATE(X,Y,CSPL)
+               ierr = -1000
+               RETURN
+            END IF
             IERR = 0
             RETURN
         ELSE IF (IERR.EQ.-2) THEN !deallocate arrays
@@ -8000,6 +8071,10 @@ SUBROUTINE SUR_SPLINE (XIN, YIN, ZOUT, VVOUT, IERR, SERR)
             ! C to -9 to indicate this fact.
             ! C
             ! C      	CALL	DBCEVL (X,NX,Y,NY,CSPL,101,XIN,YIN,PDS,IER)
+            IF (.NOT.ALLOCATED(CSPL)) THEN
+               SERR = -9
+               RETURN
+            END IF
             CALL DBCEVL (X,NX,Y,NY,CSPL,IC,XIN,YIN,PDS,IER)
             ! C
             IF (IER.NE.0) THEN
@@ -8075,6 +8150,7 @@ SUBROUTINE SURFACE (P_IN,P_DISPL,V_NORMAL,SPLERR)
           ! C  the utility PRESURFACE.
 
           CALL SUR_SPLINE (XIN, YIN, ZOUT, V_CORR, IERR, SPLERR)
+          IF (SPLERR.LT.0) RETURN
           P_DISPL(1) = P_IN(1)
           P_DISPL(2) = P_IN(2)
           P_DISPL(3) = P_IN(3) + ZOUT
@@ -8183,6 +8259,55 @@ SUBROUTINE SURFACE (P_IN,P_DISPL,V_NORMAL,SPLERR)
 
 End Subroutine surface
 
+  ! Both kernels perform the same three tangent-plane corrections. SURFACE
+  ! reads the initialized spline; all per-ray scratch lives in this call.
+  recursive subroutine refine_surface_hit(start,vin,point,normal_out,distance,err)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    implicit none
+    real(kind=skr), intent(in) :: start(3),vin(3)
+    real(kind=skr), intent(inout) :: point(3),distance
+    real(kind=skr), intent(out) :: normal_out(3)
+    integer(kind=ski), intent(out) :: err
+    real(kind=skr) :: p_true(3),tangent(3),delta(3),n(3),den,num,dz
+    integer(kind=ski) :: step,flag
+    do step=1,3
+      call surface(point,p_true,n,err)
+      if (err < 0) return
+      call dot(n,vin,den)
+      call vector(start,p_true,delta)
+      call dot(delta,n,num)
+      err = -9
+      if (den == 0.0_skr) return
+      distance = num/den
+      if (.not. ieee_is_finite(distance)) return
+      tangent = start + distance*vin
+      if (step < 3) then
+        flag = -1
+        call intercept(tangent,z_vrs,dz,flag)
+        if (flag < 0) return
+        if (.not. ieee_is_finite(dz)) return
+        point = tangent
+        point(3) = point(3)+dz
+      end if
+    end do
+    point = tangent
+    call norm(n,normal_out)
+    err = 0
+  end subroutine refine_surface_hit
+
+  ! Preserve the four columns expected by XCD. No file I/O in the ray loop.
+  recursive subroutine ray_angles(vin,vout,n,ain,aout)
+    implicit none
+    real(kind=skr), intent(in) :: vin(3),vout(3),n(3)
+    real(kind=skr), intent(out) :: ain,aout
+    real(kind=skr) :: ci,co
+    call dot(vin,n,ci)
+    call dot(vout,n,co)
+    ain = todeg*acos(max(-1.0_skr,min(1.0_skr,ci)))
+    aout = todeg*acos(max(-1.0_skr,min(1.0_skr,co)))
+  end subroutine ray_angles
+
+
 
 ! C+++
 ! C	SUBROUTINE	FA_ROT
@@ -8270,9 +8395,9 @@ End Subroutine fa_rotback
   ! Deterministic specular/conic mirror path.  The loop writes one ray
   ! column at a time; all scratch vectors are private to the OpenMP worker.
   ! The legacy MIRROR1 path remains the reference implementation for every
-  ! option that can introduce shared state, random numbers, or extra output.
+  ! option that can introduce unsupported state or random numbers.
   subroutine MIRROR1_PARALLEL_SAFE(RAY,AP,PHASE,I_WHICH,K_1,K_2,K_3,K_4,K_6, &
-                                   EFF_REF_S,EFF_REF_P)
+                                   EFF_REF_S,EFF_REF_P,ANGLE)
     implicit none
 
     real(kind=skr), dimension(:,:), intent(inout) :: ray, ap, phase
@@ -8280,18 +8405,21 @@ End Subroutine fa_rotback
     integer(kind=ski), intent(inout) :: k_1,k_2,k_3,k_4,k_6
     real(kind=skr), intent(inout) :: eff_ref_s,eff_ref_p
 
-    integer(kind=ski) :: itik, npoint_local, iflag, m_flag
+    real(kind=skr), allocatable, intent(inout) :: angle(:,:)
+    integer(kind=ski) :: itik, npoint_local, iflag, m_flag, team_count
+    real(kind=skr) :: ain,aout
     logical :: active
     real(kind=skr) :: tpar, testx, testy
     real(kind=skr) :: xfirst, xsecon, yfirst, ysecon
     real(kind=skr) :: a11,a12,a21,a22,as2,ap2,as_new,ap_new
     real(kind=skr) :: phs,php,phts,phbs,phtp,phbp
-    real(kind=skr) :: sin_val,sin_ref,sin_brg,cos_pole,waven
+    real(kind=skr) :: sin_val,sin_ref,sin_brg,waven
     real(kind=skr) :: ref_s,ref_p,phase_s,phase_p,depth_mfp_s,depth_mfp_p
     real(kind=skr) :: delta_ref,theta_b
     real(kind=skr), dimension(3) :: p_start,vvin,ppout,vnor,vtemp,vvout
     real(kind=skr), dimension(3) :: as_vec,ap_vec,as_temp,ap_temp
 
+    team_count = 1
     npoint_local = size(ray,2)
     xfirst = rwidx2
     xsecon = rwidx1
@@ -8309,14 +8437,15 @@ End Subroutine fa_rotback
 !$omp parallel do if(npoint_local >= shadow_omp_min_rays) &
 !$omp& default(none) shared(ray,ap,phase,npoint_local,i_which,ncol, &
 !$omp& xfirst,xsecon,yfirst,ysecon,f_convex,fhit_c,fshape, &
-!$omp& f_reflec,f_crystal,f_thick,z_vrs) &
-!$omp& private(iflag,m_flag,active,tpar,testx,testy,p_start,vvin,ppout, &
+!$omp& f_reflec,f_crystal,f_ripple,f_angle,angle,team_count) &
+!$omp& private(iflag,m_flag,active,ain,aout,tpar,testx,testy,p_start,vvin,ppout, &
 !$omp& vnor,vtemp,vvout,as_vec,ap_vec,as_temp,ap_temp,a11,a12,a21,a22, &
 !$omp& as2,ap2,as_new,ap_new,phs,php,phts,phbs,phtp,phbp, &
-!$omp& sin_val,sin_ref,sin_brg,cos_pole,waven,ref_s,ref_p,phase_s,phase_p, &
+!$omp& sin_val,sin_ref,sin_brg,waven,ref_s,ref_p,phase_s,phase_p, &
 !$omp& depth_mfp_s,depth_mfp_p,delta_ref,theta_b) &
 !$omp& reduction(+:k_1,k_2,k_3,k_4,k_6,eff_ref_s,eff_ref_p)
     do itik = 1,npoint_local
+      if (itik == 1) team_count = omp_get_num_threads()
       if (ray(10,itik) < 0.0D0) k_1 = k_1 + 1
       if (ray(10,itik) >= 0.0D0) k_2 = k_2 + 1
 
@@ -8339,10 +8468,20 @@ End Subroutine fa_rotback
       if (active) then
         ppout = p_start + tpar*vvin
 
-        call normal(ppout,vnor)
-        call norm(vnor,vnor)
-        if (f_convex == 0) call scalar(vnor,-1.0D0,vnor)
+        if (f_ripple == 1) then
+          call refine_surface_hit(p_start,vvin,ppout,vnor,tpar,iflag)
+          if (iflag < 0) then
+            ray(10,itik) = iflag
+            active = .false.
+          end if
+        else
+          call normal(ppout,vnor)
+          call norm(vnor,vnor)
+          if (f_convex == 0) call scalar(vnor,-1.0D0,vnor)
+        end if
+      end if
 
+      if (active) then
         phase(1,itik) = phase(1,itik) + tpar
         call proj(vvin,vnor,vtemp)
         vvout = vvin - 2.0D0*vtemp
@@ -8414,21 +8553,15 @@ End Subroutine fa_rotback
 
         if (f_reflec == 1) then
           ! In the safe subset this is the deterministic perfect-crystal
-          ! path.  CRYSTAL data are loaded by MSETUP before this loop; the
+          ! path.  CRYSTAL data are loaded by SETSOUR before this loop; the
           ! calculation below only reads that state and returns per-ray
           ! amplitudes/phases.
           call dot(vvin,vnor,sin_val)
-          call dot(vvout,vnor,sin_ref)
-          if (f_thick == 1) then
-            call dot(vnor,z_vrs,cos_pole)
-          else
-            cos_pole = 1.0D0
-          end if
           sin_val = abs(sin_val)
-          cos_pole = abs(cos_pole)
+          ! Same symmetric Bragg identity as the serial branch.
+          sin_ref = sin_val
           waven = ray(11,itik)
           sin_brg = sin_val
-          if (sin_val*sin_ref <= 0.0D0) sin_ref = -sin_ref
           call crystal(waven,sin_val,sin_ref,sin_brg,ref_s,ref_p, &
                        phase_s,phase_p,depth_mfp_s,depth_mfp_p, &
                        delta_ref,theta_b,ione)
@@ -8479,11 +8612,21 @@ End Subroutine fa_rotback
         phase(3,itik) = php
       end if
 
+      if (f_angle == 1) then
+        ! Undefined geometry (hard lost or surface failure): finite placeholders;
+        ! the fourth column remains the original negative loss code.
+        ain = 90.0_skr
+        aout = 90.0_skr
+        if (active) call ray_angles(vvin,vvout,vnor,ain,aout)
+        angle(:,itik) = [real(itik,skr),180.0_skr-ain,aout,ray(10,itik)]
+      end if
       if (ray(10,itik) >= 0.0D0) k_3 = k_3 + 1
       if (ray(10,itik) < 0.0D0)  k_4 = k_4 + 1
       if (ray(10,itik) < -1.0D6) k_6 = k_6 + 1
     end do
 !$omp end parallel do
+    write(6,'(A,I0,A,I0)') 'SHADOW_MIRROR: OpenMP safe kernel threads=',team_count, &
+                           ' max_threads=',omp_get_max_threads()
   end subroutine MIRROR1_PARALLEL_SAFE
 #endif
 
@@ -8680,10 +8823,8 @@ Subroutine MIRROR1 (RAY,AP,PHASE,I_WHICH)
 
 #ifdef SHADOW_OPENMP
         IF (shadow_omp_mirror_safe()) THEN
-          WRITE(6,'(A,I0)') 'SHADOW_MIRROR: OpenMP safe kernel max_threads=', &
-               omp_get_max_threads()
           CALL MIRROR1_PARALLEL_SAFE(RAY,AP,PHASE,I_WHICH,K_1,K_2,K_3,K_4,K_6, &
-                                     EFF_REF_S,EFF_REF_P)
+                                     EFF_REF_S,EFF_REF_P,ANGLE)
           GOTO 1100
         ELSE
           WRITE(6,'(A)') 'SHADOW_MIRROR: legacy serial kernel (safe subset not applicable)'
@@ -8691,6 +8832,11 @@ Subroutine MIRROR1 (RAY,AP,PHASE,I_WHICH)
 #endif
 
 	DO 1099 ITIK=1,NPOINT
+        if (f_angle == 1 .and. f_facet /= 1) then
+           vvin=0.0_skr
+           vvout=0.0_skr
+           vnor=0.0_skr
+        end if
 
 
 if (check_perp_comp( ray(4,itik), ray(5,itik), ray(6,itik), &
@@ -8778,54 +8924,14 @@ end if
 ! C surface specified.
 
         !DO 300 I=1,3
-        DO I=1,3
-           CALL SURFACE (PPOUT,P_TRUE,VTEMP,SURFERR)
-           ! srio@esrf.eu changed 20131120
-           !IF (SURFERR.EQ.-9) THEN
-           IF (SURFERR.LT.0) THEN
-! C	   	WRITE(6,*)'SURFERR = ',SURFERR
-                if (shadow3_verbose .eq. 1) then 
-                    print *,"MIRROR: Warning: Unable to get interpolated coordinates."
-                    print *,"                 ray number: ",itik," , Error code: ",surferr
-                end if 
-                !RAY(10,ITIK) = -9
-                RAY(10,ITIK) = SURFERR
-                go to 301
-           END IF
-! C
-! C Evaluate now the intersection of the incoming beam with a plane 
-! C tangent to the TRUE surface in P_TRUE.
-! C
-           CALL  DOT   ( VTEMP, VVIN, T_1)
-           CALL  VECTOR ( P_START, P_TRUE, P_TEMP)
-           CALL  DOT ( P_TEMP, VTEMP, T_2)
-! C
-           TPAR = T_2/T_1
-! C
-           STEMP(1) =   P_START(1) + TPAR*VVIN(1) ! 1st approx
-           STEMP(2) =   P_START(2) + TPAR*VVIN(2) !
-           STEMP(3) =   P_START(3) + TPAR*VVIN(3) !
-! C
-! C Computes ideal surface position above former approximation
-! C
-          IF (I.NE.3) THEN
-            IFLAG = -1
-            call flush() ! added srio@esrf.eu 2022-06-03 to fix a bug in version 22.2.7 appearing in linux only
-            CALL INTERCEPT ( STEMP, Z_VRS, T_2, IFLAG)
-            PPOUT(1)  =   STEMP(1)
-            PPOUT(2)  =   STEMP(2)
-            PPOUT(3)  =   STEMP(3) + T_2
-          END IF
-        END DO 
-!300	   CONTINUE
-
-        PPOUT(1) = STEMP(1)
-         PPOUT(2) = STEMP(2)
-          PPOUT(3) = STEMP(3)
-        VNOR(1)  = VTEMP(1)
-         VNOR(2)  = VTEMP(2)
-          VNOR(3)  = VTEMP(3)
-        CALL NORM     (VNOR, VNOR)
+        call refine_surface_hit(p_start,vvin,ppout,vnor,tpar,surferr)
+        if (surferr < 0) then
+           if (shadow3_verbose == 1) print *, 'MIRROR: surface error, ray/status ',itik,surferr
+           ray(10,itik) = surferr
+           vnor = 0.0_skr
+           vvout = 0.0_skr
+           go to 10000
+        end if
         ELSE   !non-ripple
 ! C
 ! C Computes the normal for the ideal surface. The normal (gradient) is 
@@ -8849,7 +8955,6 @@ end if
           IF (F_CONVEX.EQ.0)  CALL SCALAR (VNOR,-1.0D0,VNOR)
         END IF  !ripple/non-ripple
 
-301     continue
 ! C
 ! C COMPUTES THE PHASE
 ! C
@@ -9755,7 +9860,7 @@ end if
 ! * phase relation. These two incoming vectors have to be resolved into the
 ! * local S- and P- component with a new phase relation.
 ! * A_VEC will be rotated later, once the amplitude will have been determined.
-     	CALL	CROSS 	(VVIN,VNOR,AS_TEMP)	! vector pp. to inc.pl.
+        CALL CROSS_M_FLAG (VVIN,VNOR,AS_TEMP,M_FLAG)	! vector pp. to inc.pl.
      	IF (M_FLAG.EQ.1) THEN
 	CALL	DOT	(AS_VEC,AS_VEC,AS2)
 	CALL	DOT	(AP_VEC,AP_VEC,AP2)
@@ -10077,11 +10182,7 @@ end do
 ! C Save index, incidence and reflection angles for all rays.
 ! C
 	IF (F_FACET.NE.1) THEN		! already set them in facet
-	  CALL DOT (VVIN,VNOR,SIN_IN)
-	  CALL DOT (VVOUT,VNOR,SIN_OUT)
-
-  	  ANGLE_IN = TODEG*ACOS (SIN_IN)
-	  ANGLE_OUT = TODEG*ACOS (SIN_OUT)
+          call ray_angles(vvin,vvout,vnor,angle_in,angle_out)
 	END IF
 
 	  ANGLE(1,ITIK) = ITIK
@@ -13305,7 +13406,7 @@ SUBROUTINE TraceOE (oeType,ray18,npoint1,icount) bind(C,NAME="TraceOE")
         real(kind=skr),dimension(18,npoint1),  intent(in out) :: ray18
         type (poolOE),                         intent(in out) :: oeType
 
-        integer(kind=ski)      :: i,ncol1
+        integer(kind=ski)      :: i,ncol1,surface_status
         logical                :: reuse_setup
         real(kind=skr)         :: t0,t_stage,t_setup,t_restart,t_screen1
         real(kind=skr)         :: t_mirror,t_screen2,t_image,t_total
@@ -13346,7 +13447,14 @@ SUBROUTINE TraceOE (oeType,ray18,npoint1,icount) bind(C,NAME="TraceOE")
 	! C
 	! C Compute the mirror, if needed
 	! C
-	CALL MSETUP (ICOUNT)
+        CALL MSETUP (ICOUNT,surface_status)
+        IF (surface_status.NE.0) THEN
+           ! Keep the public TraceOE ABI and the SHADOW lost-ray convention.
+           WHERE (RAY18(10,:).GT.0.0_skr) RAY18(10,:) = -9.0_skr
+           shadow_trace_setup_ready = .false.
+           CALL DEALLOC
+           RETURN
+        END IF
         t_setup = shadow_wall_time() - t0
 	END IF
 	shadow_trace_setup_ready = .true.
